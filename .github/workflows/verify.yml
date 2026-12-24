@@ -37,6 +37,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A second push to the same branch or pull request supersedes the first; there
+# is nothing to learn from finishing a run for code that is already replaced.
+# Keyed on the ref, so a pull request's run and the push-to-main run that
+# follows its merge are different groups and never cancel each other.
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   contracts:
     name: contracts (cargo test)
@@ -49,6 +57,14 @@ jobs:
       # Pinning it a second time here is how the two drift apart.
       - name: Show toolchain
         run: rustc --version && cargo --version
+
+      # AFTER the toolchain step on purpose: the cache key includes the rustc
+      # version, and rustup only installs the pinned 1.99.1 on the first cargo
+      # invocation above. Keyed on Cargo.lock and the toolchain, so a dependency
+      # or compiler change misses and rebuilds from nothing. Only dependency
+      # artifacts are restored -- the workspace's own crates always recompile --
+      # so a stale cache cannot turn a red contract green.
+      - uses: Swatinem/rust-cache@v2
 
       # SCOPED WITH -p ON PURPOSE. A bare `cargo test` builds every workspace
       # member including contracts/integration-tests, whose near-workspaces
@@ -91,9 +107,18 @@ jobs:
         with:
           fetch-depth: 0
 
+      # `cache: npm` keeps npm's DOWNLOAD cache between runs, not node_modules:
+      # `npm ci` still deletes and reinstalls from the lockfile every time, so
+      # what is installed is exactly what it was. Both lockfiles are listed
+      # because apps/dashboard is not a workspace and installs separately below
+      # -- that install was 34s of this job, measured 2026-11-17.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/dashboard/package-lock.json
 
       - name: Install workspaces
         run: npm ci
@@ -151,15 +176,49 @@ jobs:
       # compiler's output. It builds WITH test-clock on purpose -- the
       # day-boundary tests need a short budget window -- which is also why that
       # wasm must never be deployed.
-      # cargo-near depends on hidapi (Ledger support), which needs libudev.
-      # Without it `cargo install` dies on "Package 'libudev' not found" --
-      # nothing to do with this project, but it stops the job before it reaches
-      # a single test.
-      - name: System deps for cargo-near
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libudev-dev pkg-config
+      #
+      # A PREBUILT cargo-near, NOT `cargo install`. Compiling it from source was
+      # 12m14s of this job's 17m02s (run 44080029585, 2026-11-17) -- more than
+      # the other two jobs put together, spent rebuilding a tool whose version
+      # never changes, on every push and every pull request.
+      #
+      # Same pin, different delivery: this is the upstream release artifact for
+      # exactly 0.22.0, so CI still tests the output of the compiler version the
+      # comment above promises. The checksum is the one near/cargo-near
+      # published beside the tarball; it is written out here rather than
+      # fetched at run time, because a checksum downloaded from the same place
+      # as the file it checks proves nothing. Bumping the version means
+      # changing BOTH lines, and the step fails if they disagree.
+      #
+      # No libudev-dev any more: that was a COMPILE-time need of hidapi. If the
+      # binary ever fails to load a shared library, the `--version` line below
+      # is where it says so, before a single test is blamed for it.
+      - name: Install cargo-near (prebuilt, pinned, checksum-verified)
+        env:
+          CARGO_NEAR_VERSION: "0.22.0"
+          CARGO_NEAR_SHA256: 9429064e30a427e96523f539cb255f3688d2345e5000d7d4e4873a8247247d1a
+        run: |
+          set -euo pipefail
+          asset="cargo-near-x86_64-unknown-linux-gnu.tar.gz"
+          url="https://github.com/near/cargo-near/releases/download/cargo-near-v${CARGO_NEAR_VERSION}/${asset}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "${RUNNER_TEMP}/${asset}" "${url}"
+          echo "${CARGO_NEAR_SHA256}  ${RUNNER_TEMP}/${asset}" | sha256sum --check --strict -
+          mkdir -p "${RUNNER_TEMP}/cargo-near"
+          tar -xzf "${RUNNER_TEMP}/${asset}" -C "${RUNNER_TEMP}/cargo-near"
+          bin="$(find "${RUNNER_TEMP}/cargo-near" -type f -name cargo-near -print -quit)"
+          test -n "${bin}" || { echo "no cargo-near binary inside ${asset}"; exit 1; }
+          install -m 0755 "${bin}" "${HOME}/.cargo/bin/cargo-near"
+          reported="$(cargo near --version)"
+          echo "${reported}"
+          case "${reported}" in
+            *"${CARGO_NEAR_VERSION}"*) ;;
+            *) echo "expected cargo-near ${CARGO_NEAR_VERSION}, got: ${reported}"; exit 1 ;;
+          esac
 
-      - name: Install cargo-near
-        run: cargo install cargo-near --locked --version 0.22.0
+      # The sandbox tests compile near-workspaces and its dependency tree, and
+      # the wasm build compiles near-sdk's -- neither changes between runs.
+      # Same reasoning and the same limits as the cache in the contracts job.
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build the sandbox wasm
         run: bash scripts/build-wasm.sh
