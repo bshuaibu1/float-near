@@ -16,6 +16,117 @@
  * early, prints nothing useful and still exits 0 fails the must-contain test.
  */
 import { execSync } from "node:child_process";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+/**
+ * ONE GATE PER CHECKOUT AT A TIME, AND THE GATE SAYS SO ITSELF.
+ *
+ * The mutation suites at the bottom of this file edit source IN PLACE, run the
+ * tests, and put the source back. Two gates in one checkout therefore read each
+ * other's mutants: on 2026-11-14 two sessions overlapped here and reported 2, 3
+ * and 8 of 42 checks failed for a tree that passed all 42 when run alone, and
+ * one of them came close to "fixing" a mutant as though it were a real bug.
+ * The rule that came out of that -- "never run anything alongside
+ * verify-all.mjs" -- lived in a document, which is the kind of rule that holds
+ * until the next session that has not read it.
+ *
+ * So the second run is refused, immediately and by name, instead of being
+ * allowed to spend four minutes producing a result nobody can trust. It is a
+ * refusal and not a wait on purpose: a gate that silently queues looks hung,
+ * and the caller is better placed to decide whether to wait.
+ *
+ * The lock is a DIRECTORY because mkdir is atomic: exactly one process can
+ * create it. It lives under node_modules/.cache, which is gitignored, is
+ * skipped by every scanner here, and exists whenever this gate can run at all.
+ * It is per checkout -- a git worktree has its own node_modules and its own
+ * source, so worktrees do not block each other, which is correct.
+ *
+ * A lock whose owner is gone is taken over rather than obeyed: a killed gate
+ * cannot clean up after itself, and a lock that outlives its process would
+ * turn "the gate is busy" into "the gate never runs again".
+ */
+const GATE_DIR = "node_modules/.cache/float-gate";
+const LOCK_DIR = `${GATE_DIR}/lock`;
+const LOCK_OWNER = `${LOCK_DIR}/owner.json`;
+const LOG_PATH = `${GATE_DIR}/last-run.log`;
+// Far longer than any run on record (the slowest measured was ten minutes).
+// Past this the pid has more likely been reused than the gate is still going.
+const LOCK_MAX_AGE_MS = 60 * 60 * 1000;
+
+function pidIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM means it exists and belongs to someone else: still alive.
+    return e.code === "EPERM";
+  }
+}
+
+function readLockOwner() {
+  try {
+    return JSON.parse(readFileSync(LOCK_OWNER, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function takeGateLock() {
+  mkdirSync(GATE_DIR, { recursive: true });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      mkdirSync(LOCK_DIR);
+      writeFileSync(
+        LOCK_OWNER,
+        JSON.stringify({ pid: process.pid, started: new Date().toISOString() }),
+      );
+      return;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    let owner = readLockOwner();
+    if (!owner) {
+      // The directory exists but names nobody: either another gate created it
+      // a moment ago and has not written its name yet, or one died between the
+      // two calls. Give the first case time to finish before assuming the second.
+      sleepMs(500);
+      owner = readLockOwner();
+    }
+    const age = owner ? Date.now() - Date.parse(owner.started) : Infinity;
+    if (owner && pidIsAlive(owner.pid) && age < LOCK_MAX_AGE_MS) {
+      console.log(
+        [
+          `verify-all is already running in this checkout (pid ${owner.pid}, started ${owner.started}).`,
+          "",
+          "The mutation suites edit source in place, so a second run here would read",
+          "the first run's mutants and both would report failures that are not real.",
+          "Wait for it to finish, then run the gate again.",
+          "",
+          `If no gate is actually running, delete ${LOCK_DIR} and retry.`,
+        ].join(LF_CHAR),
+      );
+      process.exit(3);
+    }
+    rmSync(LOCK_DIR, { recursive: true, force: true });
+  }
+  throw new Error(`could not take the gate lock at ${LOCK_DIR}`);
+}
+
+let holdsGateLock = false;
+function releaseGateLock() {
+  if (!holdsGateLock) return;
+  holdsGateLock = false;
+  rmSync(LOCK_DIR, { recursive: true, force: true });
+}
+process.on("exit", releaseGateLock);
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, () => process.exit(130));
+}
 
 const LF_CHAR = String.fromCharCode(10);
 const ESC_CHAR = String.fromCharCode(27);
@@ -549,10 +660,33 @@ for (const f of readdirSync("scripts").filter((f) => /^mutate-.*\.mjs$/.test(f))
   });
 }
 
+takeGateLock();
+holdsGateLock = true;
+
+/**
+ * EVERY STEP'S FULL OUTPUT GOES TO A FILE, so a failure can be read instead of
+ * re-run.
+ *
+ * A failing step prints its last six lines below, which is enough to name the
+ * step and rarely enough to diagnose it. Measured over the 283 runs of this
+ * gate between 2026-11-06 and 2026-11-17: 242 were piped through tail, head or
+ * grep by the caller, and 106 started within five minutes of the one before --
+ * a three-to-four-minute run repeated to see output the previous run had
+ * already produced and thrown away.
+ *
+ * Overwritten each run, so it always describes the run that just finished.
+ * Nothing here changes what passes: the file is written after the verdict on
+ * each step is already decided.
+ */
+writeFileSync(LOG_PATH, `verify-all started ${new Date().toISOString()}${LF_CHAR}`);
+
+const timings = [];
+const gateStarted = Date.now();
 let failures = 0;
 for (const s of steps) {
   let out = "";
   let code = 0;
+  const stepStarted = Date.now();
   try {
     out = execSync(s.cmd, {
       cwd: s.cwd,
@@ -589,6 +723,18 @@ for (const s of steps) {
    */
   out = out.replace(ANSI_RE, "");
 
+  const seconds = (Date.now() - stepStarted) / 1000;
+  timings.push({ name: s.name, seconds });
+  appendFileSync(
+    LOG_PATH,
+    [
+      "",
+      `===== ${s.name}  (exit ${code}, ${seconds.toFixed(1)}s)`,
+      `      ${s.cmd}   [cwd ${s.cwd}]`,
+      out,
+    ].join(LF_CHAR),
+  );
+
   /**
    * STALE BUILD ARTEFACTS ARE NOT SOURCE ERRORS.
    *
@@ -622,7 +768,7 @@ for (const s of steps) {
 
   if (problems.length) {
     failures++;
-    console.log(`  FAIL  ${s.name}  (${problems.join("; ")})`);
+    console.log(`  FAIL  ${s.name}  (${problems.join("; ")})  [${seconds.toFixed(1)}s]`);
     console.log(
       out
         .split("\n")
@@ -633,13 +779,25 @@ for (const s of steps) {
     );
   } else {
     const summary = (out.match(/Tests\s+\d+ passed[^\n]*/) || [])[0];
-    console.log(`  ok    ${s.name}${summary ? `  - ${summary.trim()}` : ""}`);
+    console.log(
+      `  ok    ${s.name}${summary ? `  - ${summary.trim()}` : ""}  [${seconds.toFixed(1)}s]`,
+    );
   }
 }
+
+// Where the time went, so the next person to speed this up starts from a
+// measurement and not a guess. Printed on a pass and on a failure alike.
+const slowest = [...timings].sort((a, b) => b.seconds - a.seconds).slice(0, 5);
+console.log("");
+console.log(
+  `${((Date.now() - gateStarted) / 1000).toFixed(0)}s total; slowest: ` +
+    slowest.map((t) => `${t.name} ${t.seconds.toFixed(0)}s`).join(", "),
+);
 
 console.log("");
 if (failures) {
   console.log(`${failures} of ${steps.length} checks FAILED`);
+  console.log(`full output of every step: ${LOG_PATH}`);
   process.exit(1);
 }
 console.log(`all ${steps.length} checks passed`);
